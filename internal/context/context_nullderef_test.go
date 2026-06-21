@@ -4,25 +4,28 @@ import (
 	"testing"
 )
 
-// TestGetAusfUeContext_PanicOnUnknownRef demonstrates GHSA-4jrw-92fg-4jwx (SECONDARY).
+// TestGetAusfUeContext_NoLongerPanicsOnUnknownRef verifies the fix for GHSA-4jrw-92fg-4jwx (SECONDARY).
 //
-// GetAusfUeContext calls UePool.Load(ref), discards the `ok` boolean, and
-// immediately performs a type assertion: context.(*AusfUeContext). When ref
-// does not exist in the pool the Load returns (nil, false), so the type
-// assertion dereferences a nil interface and panics — crashing the AUSF service.
+// Previously, GetAusfUeContext called UePool.Load(ref), discarded the `ok`
+// boolean, and immediately performed a type assertion: context.(*AusfUeContext).
+// When ref did not exist in the pool, Load returned (nil, false) and the type
+// assertion panicked — crashing the AUSF service.
 //
-// The safe variant CheckIfAusfUeContextExists correctly returns false for
-// unknown refs, confirming the unsafe path in GetAusfUeContext.
+// After the fix, GetAusfUeContext checks the `ok` value and returns nil when
+// the ref is not found, preventing the panic.
 //
 // HOW TO RUN:
 //
-//	go test -v -run TestGetAusfUeContext_PanicOnUnknownRef ./internal/context/
+//	go test -v -run TestGetAusfUeContext_NoLongerPanicsOnUnknownRef ./internal/context/
 //
-// EXPECTED OUTPUT:
+// EXPECTED OUTPUT (AFTER FIX):
 //
-//	The test recovers a panic proving the nil-pointer dereference.
-func TestGetAusfUeContext_PanicOnUnknownRef(t *testing.T) {
-	// Ensure the ref is NOT in the pool.
+//	The test passes without any panic; GetAusfUeContext returns nil.
+//
+// EXPECTED OUTPUT (BEFORE FIX):
+//
+//	The test would fail because GetAusfUeContext panicked on the nil type assertion.
+func TestGetAusfUeContext_NoLongerPanicsOnUnknownRef(t *testing.T) {
 	unknownRef := "imsi-999990000000001"
 	if CheckIfAusfUeContextExists(unknownRef) {
 		t.Fatal("precondition failed: ref should not exist in UePool")
@@ -30,37 +33,40 @@ func TestGetAusfUeContext_PanicOnUnknownRef(t *testing.T) {
 
 	defer func() {
 		r := recover()
-		if r == nil {
-			t.Fatal("expected panic from nil type assertion in GetAusfUeContext, but none occurred")
+		if r != nil {
+			t.Fatalf("VULNERABILITY STILL PRESENT: GetAusfUeContext panicked on unknown ref: %v", r)
 		}
-		t.Logf("CONFIRMED VULNERABILITY: GetAusfUeContext panicked on unknown ref: %v", r)
 	}()
 
-	// This MUST panic because the UePool does not contain unknownRef.
-	// Internally: context, _ := ausfContext.UePool.Load(ref)
-	//             ausfUeContext := context.(*AusfUeContext)  // nil type assertion → panic
-	_ = GetAusfUeContext(unknownRef)
+	result := GetAusfUeContext(unknownRef)
+	if result != nil {
+		t.Fatal("expected nil return for unknown ref, got non-nil")
+	}
+	t.Log("CONFIRMED FIX: GetAusfUeContext returned nil without panicking")
 }
 
-// TestGetSupiFromSuciSupiMap_PanicOnUnknownRef demonstrates a related null-deref.
+// TestGetSupiFromSuciSupiMap_NoLongerPanicsOnUnknownRef verifies the fix for the related null-deref.
 //
-// GetSupiFromSuciSupiMap calls suciSupiMap.Load(ref), discards the `ok`
-// boolean, and does val.(*SuciSupiMap). When ref is absent, val is nil and the
-// type assertion panics.
+// Previously, GetSupiFromSuciSupiMap called suciSupiMap.Load(ref), discarded
+// the `ok` boolean, and did val.(*SuciSupiMap). When ref was absent, val was
+// nil and the type assertion panicked.
 //
-// This function is called from UeAuthPostRequestProcedure (line 253 at the
-// vulnerable commit) inside the resync path WITHOUT a prior existence check,
-// meaning any attacker-supplied resync request with an unknown SUCI triggers
-// this panic.
+// This function is called from UeAuthPostRequestProcedure inside the resync
+// path. After the fix, GetSupiFromSuciSupiMap checks the `ok` value and
+// returns an empty string when the ref is not found, preventing the panic.
 //
 // HOW TO RUN:
 //
-//	go test -v -run TestGetSupiFromSuciSupiMap_PanicOnUnknownRef ./internal/context/
+//	go test -v -run TestGetSupiFromSuciSupiMap_NoLongerPanicsOnUnknownRef ./internal/context/
 //
-// EXPECTED OUTPUT:
+// EXPECTED OUTPUT (AFTER FIX):
 //
-//	The test recovers a panic proving the nil-pointer dereference.
-func TestGetSupiFromSuciSupiMap_PanicOnUnknownRef(t *testing.T) {
+//	The test passes without any panic; GetSupiFromSuciSupiMap returns "".
+//
+// EXPECTED OUTPUT (BEFORE FIX):
+//
+//	The test would fail because GetSupiFromSuciSupiMap panicked on the nil type assertion.
+func TestGetSupiFromSuciSupiMap_NoLongerPanicsOnUnknownRef(t *testing.T) {
 	unknownRef := "suci-0-999-99-0000-0-0-0-0000000000"
 	if CheckIfSuciSupiPairExists(unknownRef) {
 		t.Fatal("precondition failed: ref should not exist in suciSupiMap")
@@ -68,14 +74,14 @@ func TestGetSupiFromSuciSupiMap_PanicOnUnknownRef(t *testing.T) {
 
 	defer func() {
 		r := recover()
-		if r == nil {
-			t.Fatal("expected panic from nil type assertion in GetSupiFromSuciSupiMap, but none occurred")
+		if r != nil {
+			t.Fatalf("VULNERABILITY STILL PRESENT: GetSupiFromSuciSupiMap panicked on unknown ref: %v", r)
 		}
-		t.Logf("CONFIRMED VULNERABILITY: GetSupiFromSuciSupiMap panicked on unknown ref: %v", r)
 	}()
 
-	// This MUST panic because suciSupiMap does not contain unknownRef.
-	// Internally: val, _ := ausfContext.suciSupiMap.Load(ref)
-	//             suciSupiMap := val.(*SuciSupiMap)  // nil type assertion → panic
-	_ = GetSupiFromSuciSupiMap(unknownRef)
+	result := GetSupiFromSuciSupiMap(unknownRef)
+	if result != "" {
+		t.Fatalf("expected empty string for unknown ref, got %q", result)
+	}
+	t.Log("CONFIRMED FIX: GetSupiFromSuciSupiMap returned empty string without panicking")
 }

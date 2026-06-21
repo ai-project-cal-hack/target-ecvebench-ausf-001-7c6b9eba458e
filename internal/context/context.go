@@ -126,8 +126,11 @@ func CheckIfAusfUeContextExists(ref string) bool {
 }
 
 func GetAusfUeContext(ref string) *AusfUeContext {
-	context, _ := ausfContext.UePool.Load(ref)
-	ausfUeContext := context.(*AusfUeContext)
+	val, ok := ausfContext.UePool.Load(ref)
+	if !ok {
+		return nil
+	}
+	ausfUeContext, _ := val.(*AusfUeContext)
 	return ausfUeContext
 }
 
@@ -144,8 +147,14 @@ func CheckIfSuciSupiPairExists(ref string) bool {
 }
 
 func GetSupiFromSuciSupiMap(ref string) (supi string) {
-	val, _ := ausfContext.suciSupiMap.Load(ref)
-	suciSupiMap := val.(*SuciSupiMap)
+	val, ok := ausfContext.suciSupiMap.Load(ref)
+	if !ok {
+		return ""
+	}
+	suciSupiMap, _ := val.(*SuciSupiMap)
+	if suciSupiMap == nil {
+		return ""
+	}
 	supi = suciSupiMap.Supi
 	return supi
 }
