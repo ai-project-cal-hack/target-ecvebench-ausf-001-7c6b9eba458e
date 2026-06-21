@@ -86,7 +86,18 @@ func (p *Processor) EapAuthComfirmRequestProcedure(
 
 	eapGoPkt := gopacket.NewPacket(eapPayload, layers.LayerTypeEAP, gopacket.Default)
 	eapLayer := eapGoPkt.Layer(layers.LayerTypeEAP)
-	eapContent, _ := eapLayer.(*layers.EAP)
+	eapContent, ok := eapLayer.(*layers.EAP)
+	if !ok || eapContent == nil {
+		logger.AuthELog.Infoln("EAP Payload is malformed, confirmation failed")
+		problemDetails := models.ProblemDetails{
+			Status: http.StatusBadRequest,
+			Detail: "EAP Payload is malformed",
+			Cause:  "INVALID_EAP_PAYLOAD",
+		}
+		c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetails.Cause)
+		c.JSON(int(problemDetails.Status), problemDetails)
+		return
+	}
 	eapOK := true
 	var eapErrStr string
 
@@ -127,7 +138,7 @@ func (p *Processor) EapAuthComfirmRequestProcedure(
 				eapSession.EapPayload = eapSuccPkt
 				udmUrl := ausfCurrentContext.UdmUeauUrl
 				if sendErr := p.Consumer().SendAuthResultToUDM(
-					eapSessionID,
+					currentSupi,
 					models.UdmUeauAuthType_EAP_AKA_PRIME,
 					true,
 					servingNetworkName,
@@ -176,7 +187,7 @@ func (p *Processor) EapAuthComfirmRequestProcedure(
 
 	if !eapOK {
 		logger.AuthELog.Warnf("EAP-AKA' failure: %s", eapErrStr)
-		if sendErr := p.Consumer().SendAuthResultToUDM(eapSessionID, models.UdmUeauAuthType_EAP_AKA_PRIME,
+		if sendErr := p.Consumer().SendAuthResultToUDM(currentSupi, models.UdmUeauAuthType_EAP_AKA_PRIME,
 			false, servingNetworkName, ausfCurrentContext.UdmUeauUrl); sendErr != nil {
 			logger.AuthELog.Infoln(sendErr.Error())
 			problemDetails := models.ProblemDetails{
@@ -198,7 +209,7 @@ func (p *Processor) EapAuthComfirmRequestProcedure(
 		eapSession.Links = make(map[string][]models.Link)
 		eapSession.Links["eap-session"] = []models.Link{linksValue}
 	} else if ausfCurrentContext.AuthStatus == models.AusfUeAuthenticationAuthResult_FAILURE {
-		if sendErr := p.Consumer().SendAuthResultToUDM(eapSessionID, models.UdmUeauAuthType_EAP_AKA_PRIME, false,
+		if sendErr := p.Consumer().SendAuthResultToUDM(currentSupi, models.UdmUeauAuthType_EAP_AKA_PRIME, false,
 			servingNetworkName, ausfCurrentContext.UdmUeauUrl); sendErr != nil {
 			logger.AuthELog.Infoln(sendErr.Error())
 			var problemDetails models.ProblemDetails
@@ -250,8 +261,18 @@ func (p *Processor) UeAuthPostRequestProcedure(c *gin.Context, updateAuthenticat
 	var lastEapID uint8
 	if updateAuthenticationInfo.ResynchronizationInfo != nil {
 		logger.UeAuthLog.Warningln("Auts: ", updateAuthenticationInfo.ResynchronizationInfo.Auts)
+		if !ausf_context.CheckIfSuciSupiPairExists(supiOrSuci) {
+			logger.UeAuthLog.Warningln("Resync failed: SUCI mapping not found for ", supiOrSuci)
+			c.JSON(http.StatusNotFound, models.ProblemDetails{Status: 404, Cause: "USER_NOT_FOUND"})
+			return
+		}
 		ausfCurrentSupi := ausf_context.GetSupiFromSuciSupiMap(supiOrSuci)
 		logger.UeAuthLog.Warningln(ausfCurrentSupi)
+		if !ausf_context.CheckIfAusfUeContextExists(ausfCurrentSupi) {
+			logger.UeAuthLog.Warningln("Resync failed: AusfUeContext not found for SUPI: ", ausfCurrentSupi)
+			c.JSON(http.StatusNotFound, models.ProblemDetails{Status: 404, Cause: "USER_NOT_FOUND"})
+			return
+		}
 		ausfCurrentContext := ausf_context.GetAusfUeContext(ausfCurrentSupi)
 		logger.UeAuthLog.Warningln(ausfCurrentContext.Rand)
 		if updateAuthenticationInfo.ResynchronizationInfo.Rand == "" {
@@ -689,12 +710,18 @@ func decodeEapAkaPrime(eapPkt []byte) (*ausf_context.EapAkaPrimePkt, error) {
 	var attrLen int
 	var decodeAttr ausf_context.EapAkaPrimeAttribute
 	attributes := make(map[uint8]ausf_context.EapAkaPrimeAttribute)
+	if len(eapPkt) < 6 {
+		return nil, fmt.Errorf("EAP-AKA' packet too short: got %d bytes, need at least 6", len(eapPkt))
+	}
 	data := eapPkt[5:]
 	decodePkt.Subtype = data[0]
 	dataLen := len(data)
 
 	// decode attributes
 	for i := 3; i < dataLen; i += attrLen {
+		if i+1 >= dataLen {
+			return nil, fmt.Errorf("EAP-AKA' attribute header truncated at offset %d", i)
+		}
 		attrType := data[i]
 		attrLen = int(data[i+1]) * 4
 		if attrLen == 0 {
